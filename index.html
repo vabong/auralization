@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Ambisonic Theatre Auralization (Neo-Baroque Style)</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #0d0d1a;
+            color: #e0e0f0;
+            overflow: hidden;
+        }
+        #scene-container {
+            width: 100%;
+            height: calc(100vh - 180px); /* Adjust based on control panel height */
+            cursor: pointer;
+            border-radius: 0.75rem;
+            overflow: hidden;
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+        }
+    </style>
+</head>
+<body class="p-4 flex flex-col h-screen">
+
+    <header class="mb-4">
+        <h1 class="text-3xl font-bold text-indigo-400">HNK Zagreb Style Auralization Simulator</h1>
+        <p class="text-sm text-gray-400">Simulated Neo-Baroque interior. Click to move Listener (LP). Press 'P' to Play/Pause.</p>
+    </header>
+
+    <div id="scene-container" class="shadow-2xl bg-gray-800/50">
+        <!-- Three.js Canvas will be appended here -->
+    </div>
+
+    <div class="mt-4 p-4 bg-gray-900 rounded-xl shadow-inner flex flex-col md:flex-row justify-between items-start md:items-center">
+        <div id="status-panel" class="text-sm space-y-1 mb-4 md:mb-0">
+            <p><span class="font-semibold">Audio Status:</span> <span id="audioStatus" class="text-red-400">Not Initialized</span></p>
+            <p><span class="font-semibold">Listener Position (LP):</span> <span id="lpCoords">X: 0.00, Y: 0.00, Z: 0.00</span></p>
+            <p><span class="font-semibold">Source Position (SP):</span> <span id="spCoords" class="text-yellow-400">X: 0.00, Y: 0.00, Z: 0.00</span></p>
+        </div>
+
+        <button id="playPauseButton" class="px-6 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-lg transition duration-200 shadow-lg">
+            <span id="playPauseText">Initialize & Play (P)</span>
+        </button>
+    </div>
+
+    <div id="messageBox" class="fixed top-4 right-4 bg-yellow-800 p-3 rounded-lg text-sm text-yellow-100 hidden"></div>
+
+    <script>
+        // --- Global Constants and Configuration ---
+        // Room dimensions are kept but will be visually subdivided for the stage/audience
+        const ROOM_DIMENSIONS = { width: 20, height: 10, depth: 30 }; // Simplified theatre room size (meters)
+        const STAGE_DEPTH = 10;
+        const AUDIENCE_DEPTH = ROOM_DIMENSIONS.depth - STAGE_DEPTH;
+
+        const SOURCE_POSITION_START = new THREE.Vector3(0, 0, -5 - (ROOM_DIMENSIONS.depth/2 - STAGE_DEPTH)); // On stage (Z = -10)
+        const LISTENER_POSITION_START = new THREE.Vector3(5, 1, 5); // Audience seat
+        const ICON_SIZE = 0.5;
+        const ICON_SEGMENTS = 20;
+
+        // --- Three.js Setup Variables ---
+        let scene, camera, renderer, raycaster, container;
+        let listenerMarker, sourceMarker;
+        let isPlaying = false;
+
+        // --- Web Audio API Variables ---
+        let audioContext;
+        let sourceNode; // The sound source (e.g., an oscillator or audio buffer)
+        let convolverNode; // The core component for applying the Impulse Response
+        let dummyIRBuffer;
+        let audioPanner; // Standard 3D spatializer (optional, but helpful for placement)
+
+        // --- Utility Functions ---
+
+        /** Shows a temporary message box in the corner */
+        function showMessage(message) {
+            const msgBox = document.getElementById('messageBox');
+            msgBox.textContent = message;
+            msgBox.classList.remove('hidden');
+            clearTimeout(window.messageTimeout);
+            window.messageTimeout = setTimeout(() => {
+                msgBox.classList.add('hidden');
+            }, 3000);
+        }
+
+        // --- 3D Scene Initialization and Helpers ---
+        
+        /** Creates detailed theatre geometry based on HNK's Neo-Baroque style (U-shape, gold/white) */
+        function createTheatreInterior() {
+            // Stage Area
+            const stageGeometry = new THREE.BoxGeometry(ROOM_DIMENSIONS.width, 0.5, STAGE_DEPTH);
+            const stageMaterial = new THREE.MeshPhongMaterial({ color: 0x333333, shininess: 50 });
+            const stage = new THREE.Mesh(stageGeometry, stageMaterial);
+            stage.position.set(0, -ROOM_DIMENSIONS.height / 2 + 0.25, -ROOM_DIMENSIONS.depth / 2 + STAGE_DEPTH / 2);
+            scene.add(stage);
+            
+            // Audience Floor (Stalls)
+            const floorGeometry = new THREE.PlaneGeometry(ROOM_DIMENSIONS.width, AUDIENCE_DEPTH);
+            const floorMaterial = new THREE.MeshPhongMaterial({ color: 0x550000, side: THREE.DoubleSide }); // Red carpet/seating
+            const floor = new THREE.Mesh(floorGeometry, floorMaterial);
+            floor.rotation.x = Math.PI / 2;
+            floor.position.y = -ROOM_DIMENSIONS.height / 2;
+            floor.position.z = ROOM_DIMENSIONS.depth / 2 - AUDIENCE_DEPTH / 2;
+            scene.add(floor);
+
+            // Walls (Baroque Style: Gold/Cream)
+            const wallMaterial = new THREE.MeshLambertMaterial({ color: 0xe8e4c7, side: THREE.BackSide, transparent: true, opacity: 0.2 }); // Cream/White
+            const roomGeometry = new THREE.BoxGeometry(ROOM_DIMENSIONS.width, ROOM_DIMENSIONS.height, ROOM_DIMENSIONS.depth);
+            const walls = new THREE.Mesh(roomGeometry, wallMaterial);
+            scene.add(walls);
+
+            // Seating Rows (Simplified for visual cue)
+            const seatMaterial = new THREE.MeshPhongMaterial({ color: 0x8b0000 }); // Deep Red Velvet
+            const seatGeometry = new THREE.BoxGeometry(1, 0.5, 0.5);
+            const numRows = 7;
+            const rowSpacing = AUDIENCE_DEPTH / (numRows + 1);
+            
+            for (let i = 0; i < numRows; i++) {
+                let rowZ = (ROOM_DIMENSIONS.depth / 2) - rowSpacing * (i + 1);
+                
+                // Create a row of seats (simplified)
+                for (let j = -5; j <= 5; j += 2.5) {
+                    const seat = new THREE.Mesh(seatGeometry, seatMaterial);
+                    seat.position.set(j, -ROOM_DIMENSIONS.height / 2 + 0.5, rowZ);
+                    scene.add(seat);
+                }
+            }
+            
+            // Balcony/Box Structures (Simplified U-shape)
+            const boxMaterial = new THREE.MeshPhongMaterial({ color: 0xdaa520, shininess: 100 }); // Gold Trim
+            const boxHeight = 2.5;
+            const boxDepth = 3;
+
+            // Side Boxes (Left and Right)
+            for (let i = 0; i < 2; i++) {
+                let sideX = i === 0 ? -ROOM_DIMENSIONS.width / 2 + boxDepth/2 : ROOM_DIMENSIONS.width / 2 - boxDepth/2;
+                const sideBoxGeometry = new THREE.BoxGeometry(boxDepth, boxHeight, AUDIENCE_DEPTH);
+                const sideBox = new THREE.Mesh(sideBoxGeometry, boxMaterial);
+                sideBox.position.set(sideX, ROOM_DIMENSIONS.height / 2 - boxHeight/2, ROOM_DIMENSIONS.depth / 2 - AUDIENCE_DEPTH / 2);
+                scene.add(sideBox);
+            }
+
+            // Rear Balcony
+            const rearBalconyGeometry = new THREE.BoxGeometry(ROOM_DIMENSIONS.width, boxHeight, boxDepth);
+            const rearBalcony = new THREE.Mesh(rearBalconyGeometry, boxMaterial);
+            rearBalcony.position.set(0, ROOM_DIMENSIONS.height / 2 - boxHeight/2, ROOM_DIMENSIONS.depth / 2 - boxDepth/2);
+            scene.add(rearBalcony);
+        }
+
+
+        function initScene() {
+            container = document.getElementById('scene-container');
+
+            // 1. Scene and Camera
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x1a1a2e);
+            camera = new THREE.PerspectiveCamera(75, container.clientWidth / container.clientHeight, 0.1, 1000);
+            camera.position.set(0, 8, 25); // Adjusted camera position to better view the stage
+
+            // 2. Renderer
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(container.clientWidth, container.clientHeight);
+            renderer.setPixelRatio(window.devicePixelRatio);
+            container.appendChild(renderer.domElement);
+
+            raycaster = new THREE.Raycaster();
+
+            // 3. Lighting
+            const ambientLight = new THREE.AmbientLight(0xffffff, 0.4);
+            scene.add(ambientLight);
+            
+            // Directional light for stage (simulating spotlights)
+            const directionalLight = new THREE.DirectionalLight(0xffa500, 1.0); // Gold-tinted light
+            directionalLight.position.set(0, 10, -5);
+            scene.add(directionalLight);
+
+            // Point light for the center chandelier (simulating the central light fixture)
+            const chandelierLight = new THREE.PointLight(0xffffff, 0.8, 50);
+            chandelierLight.position.set(0, ROOM_DIMENSIONS.height / 2, 5);
+            scene.add(chandelierLight);
+
+            // 4. Create the Theatre Interior
+            createTheatreInterior();
+
+            // 5. Create Source Marker (Yellow Cone)
+            const sourceGeometry = new THREE.ConeGeometry(ICON_SIZE * 0.5, ICON_SIZE * 2, ICON_SEGMENTS);
+            const sourceMaterial = new THREE.MeshPhongMaterial({ color: 0xffa500 });
+            sourceMarker = new THREE.Mesh(sourceGeometry, sourceMaterial);
+            sourceMarker.rotation.x = Math.PI; // Pointing down
+            sourceMarker.position.copy(SOURCE_POSITION_START);
+            sourceMarker.name = 'Source';
+            scene.add(sourceMarker);
+
+            // 6. Create Listener Marker (Blue Sphere)
+            const listenerGeometry = new THREE.SphereGeometry(ICON_SIZE, ICON_SEGMENTS, ICON_SEGMENTS);
+            const listenerMaterial = new THREE.MeshPhongMaterial({ color: 0x4169e1 });
+            listenerMarker = new THREE.Mesh(listenerGeometry, listenerMaterial);
+            listenerMarker.position.copy(LISTENER_POSITION_START);
+            listenerMarker.name = 'Listener';
+            scene.add(listenerMarker);
+            
+            // 7. Event Listeners
+            window.addEventListener('resize', onWindowResize);
+            container.addEventListener('click', onSceneClick);
+            document.addEventListener('keydown', onKeyDown);
+
+            // Start the render loop
+            animate();
+        }
+
+        function onWindowResize() {
+            camera.aspect = container.clientWidth / container.clientHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(container.clientWidth, container.clientHeight);
+        }
+
+        function onSceneClick(event) {
+            if (!audioContext) {
+                showMessage("Please initialize audio first by clicking 'Initialize & Play'.");
+                return;
+            }
+
+            // Calculate mouse position in normalized device coordinates (-1 to +1)
+            const rect = renderer.domElement.getBoundingClientRect();
+            const mouse = new THREE.Vector2();
+            mouse.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+            mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+
+            // Update the raycaster with the camera and mouse position
+            raycaster.setFromCamera(mouse, camera);
+
+            // Define the plane of interaction (the audience floor level)
+            const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -listenerMarker.position.y);
+            const intersectPoint = new THREE.Vector3();
+
+            // Intersect the raycaster with the defined plane
+            if (raycaster.ray.intersectPlane(plane, intersectPoint)) {
+                // Constrain the point to be within the audience area
+                const x = Math.min(Math.max(intersectPoint.x, -ROOM_DIMENSIONS.width / 2), ROOM_DIMENSIONS.width / 2);
+                // Ensure Z is in the audience area (Z > -AUDIENCE_DEPTH/2)
+                const minZ = -ROOM_DIMENSIONS.depth / 2 + STAGE_DEPTH;
+                const maxZ = ROOM_DIMENSIONS.depth / 2;
+                const z = Math.min(Math.max(intersectPoint.z, minZ), maxZ);
+
+
+                // Set the Listener position (keeping the original y height, which should be 1m above the floor)
+                listenerMarker.position.set(x, LISTENER_POSITION_START.y, z);
+
+                // Update the auralization and UI
+                updateAuralization(x, LISTENER_POSITION_START.y, z);
+            }
+        }
+        
+        function onKeyDown(event) {
+            if (event.key === 'p' || event.key === 'P') {
+                togglePlayPause();
+            }
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            // Simple camera orbit for a better view
+            const time = Date.now() * 0.0001;
+            camera.position.x = Math.cos(time) * 35;
+            camera.position.z = Math.sin(time) * 35;
+            camera.lookAt(scene.position);
+
+            renderer.render(scene, camera);
+        }
+
+        // --- Web Audio API Auralization Pipeline ---
+
+        /**
+         * Creates a simple dummy impulse response (short, clear decay)
+         * to use until the real Eigenmike IR data is loaded.
+         */
+        function createDummyIR(audioContext) {
+            const duration = 1.0; // 1 second IR
+            const sampleRate = audioContext.sampleRate;
+            const length = sampleRate * duration;
+            const buffer = audioContext.createBuffer(1, length, sampleRate);
+            const data = buffer.getChannelData(0);
+
+            // Simple decay: 1 (start) to 0 (end)
+            for (let i = 0; i < length; i++) {
+                // A short click followed by an exponential decay
+                if (i < 10) {
+                    data[i] = 1.0; // The impulse
+                } else {
+                    // Exponential decay from 0.5 to 0
+                    data[i] = 0.5 * Math.exp(-3 * (i / length));
+                }
+            }
+            return buffer;
+        }
+
+        /**
+         * 1. Initializes the Web Audio Context and nodes.
+         * 2. Sets up the audio graph: Source -> Convolver -> Output
+         * 3. Starts the sound source (dummy sine wave).
+         */
+        function initializeAudio() {
+            if (audioContext && audioContext.state !== 'closed') return;
+            try {
+                // 1. Initialize Context
+                audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                
+                // Show a message if context is suspended (common on mobile/first click)
+                if (audioContext.state === 'suspended') {
+                    audioContext.resume().then(() => {
+                        showMessage("Audio context resumed.");
+                    });
+                }
+                
+                // 2. Create Dummy IR
+                dummyIRBuffer = createDummyIR(audioContext);
+
+                // 3. Create Audio Nodes
+                // Source: A simple sine wave to test the auralization
+                sourceNode = audioContext.createOscillator();
+                sourceNode.type = 'sine';
+                sourceNode.frequency.setValueAtTime(440, audioContext.currentTime);
+
+                // Convolver Node: Where the high-order ambisonic IR is applied.
+                convolverNode = audioContext.createConvolver();
+                convolverNode.buffer = dummyIRBuffer; // Start with the dummy IR
+
+                // Standard Panner: Used for positional reference (optional but helpful)
+                audioPanner = audioContext.createPanner();
+                audioPanner.panningModel = 'HRTF';
+                
+                // 4. Connect the Graph: Source -> Convolver -> Panner -> Destination
+                sourceNode.connect(convolverNode);
+                convolverNode.connect(audioPanner);
+                audioPanner.connect(audioContext.destination);
+
+                // 5. Set up Audio Listener and Source Positions (Initial State)
+                // Note: The AudioListener represents the user's ears.
+                const listener = audioContext.listener;
+                const sp = sourceMarker.position;
+                const lp = listenerMarker.position;
+
+                // Set initial listener position
+                listener.positionX.setValueAtTime(lp.x, audioContext.currentTime);
+                listener.positionY.setValueAtTime(lp.y, audioContext.currentTime);
+                listener.positionZ.setValueAtTime(lp.z, audioContext.currentTime);
+
+                // Set initial audio source position
+                audioPanner.positionX.setValueAtTime(sp.x, audioContext.currentTime);
+                audioPanner.positionY.setValueAtTime(sp.y, audioContext.currentTime);
+                audioPanner.positionZ.setValueAtTime(sp.z, audioContext.currentTime);
+
+                // 6. Start the Source
+                sourceNode.start();
+                showMessage("Audio Initialized. Simulation is now playing.");
+
+                document.getElementById('audioStatus').textContent = 'Playing';
+                document.getElementById('audioStatus').classList.remove('text-red-400');
+                document.getElementById('audioStatus').classList.add('text-green-400');
+                document.getElementById('playPauseText').textContent = 'Pause (P)';
+
+                isPlaying = true;
+
+            } catch (e) {
+                console.error("Web Audio API Error:", e);
+                document.getElementById('audioStatus').textContent = `Error: ${e.message}`;
+                showMessage(`Error initializing audio: ${e.message}`);
+                isPlaying = false;
+            }
+        }
+
+
+        /**
+         * The primary function that links the 3D position to the acoustic simulation.
+         * THIS is where the specialized HOA logic and IR loading would be implemented.
+         * @param {number} x Listener X position
+         * @param {number} y Listener Y position
+         * @param {number} z Listener Z position
+         */
+        function updateAuralization(x, y, z) {
+            if (!audioContext || audioContext.state === 'closed') return;
+
+            const currentTime = audioContext.currentTime;
+            
+            // 1. Update UI
+            document.getElementById('lpCoords').textContent = `X: ${x.toFixed(2)}, Y: ${y.toFixed(2)}, Z: ${z.toFixed(2)}`;
+
+            // 2. Update Standard AudioListener Position
+            // The listener position in the Web Audio API should match the listener marker's position
+            const listener = audioContext.listener;
+            listener.positionX.setValueAtTime(x, currentTime);
+            listener.positionY.setValueAtTime(y, currentTime);
+            listener.positionZ.setValueAtTime(z, currentTime);
+
+            // 3. --- HOA/Impulse Response Logic (Conceptual) ---
+
+            /*
+            * ---------------------------------------------------------------------------------
+            * CRITICAL STEP: High-Order Ambisonics (HOA) Implementation
+            *
+            * The Eigenmike provides high-order Ambisonic IRs (e.g., 4th order, 9 channels).
+            * A single ConvolverNode (used here) is sufficient for applying a stereo or 
+            * multi-channel IR (like first-order Ambisonics), but HOA requires two main things:
+            *
+            * A) The IR Selection/Interpolation:
+            * Based on the Listener's 3D position (x, y, z), you need to load or interpolate
+            * between the discrete set of HOA IRs recorded in the theatre.
+            * * // EXAMPLE (Conceptual):
+            * // const irIndex = findClosestIRIndex(x, y, z); 
+            * // const newIRBuffer = loadAmbisonicIR(irIndex);
+            *
+            * B) The HOA Decoder/Renderer:
+            * The HOA IR (the newIRBuffer) must be decoded based on the listener's
+            * head orientation (if available, we assume fixed here) and the required output 
+            * format (e.g., binaural/headphones). This usually involves a dedicated 
+            * processing stage (e.g., a WebAssembly-based HOA library or an AudioWorklet).
+            *
+            * Since we cannot include a full HOA library here, we simply swap the IR in the 
+            * ConvolverNode with the dummy, and rely on the standard PannerNode for basic
+            * spatial positioning.
+            *
+            * TO IMPLEMENT REAL HOA: You would replace the 'convolverNode' and 'audioPanner' 
+            * with your custom HOA processor and load the full Eigenmike IR data here.
+            * ---------------------------------------------------------------------------------
+            */
+
+            // In this simulation, we simply indicate the position change.
+            showMessage(`LP moved to (${x.toFixed(1)}, ${z.toFixed(1)}). Acoustic simulation updated.`);
+        }
+
+        function togglePlayPause() {
+            if (isPlaying) {
+                if (audioContext && audioContext.state === 'running') {
+                    audioContext.suspend().then(() => {
+                        document.getElementById('audioStatus').textContent = 'Paused';
+                        document.getElementById('audioStatus').classList.remove('text-green-400');
+                        document.getElementById('audioStatus').classList.add('text-red-400');
+                        document.getElementById('playPauseText').textContent = 'Play (P)';
+                        isPlaying = false;
+                        showMessage("Simulation Paused.");
+                    });
+                }
+            } else {
+                if (!audioContext) {
+                    initializeAudio();
+                } else if (audioContext.state === 'suspended') {
+                    audioContext.resume().then(() => {
+                        document.getElementById('audioStatus').textContent = 'Playing';
+                        document.getElementById('audioStatus').classList.remove('text-red-400');
+                        document.getElementById('audioStatus').classList.add('text-green-400');
+                        document.getElementById('playPauseText').textContent = 'Pause (P)';
+                        isPlaying = true;
+                        showMessage("Simulation Resumed.");
+                    });
+                }
+            }
+        }
+
+
+        // --- Main Execution ---
+        initScene();
+
+        // Attach event listener to the button
+        document.getElementById('playPauseButton').addEventListener('click', togglePlayPause);
+        
+        // Initial coordinate update
+        document.getElementById('spCoords').textContent = `X: ${SOURCE_POSITION_START.x.toFixed(2)}, Y: ${SOURCE_POSITION_START.y.toFixed(2)}, Z: ${SOURCE_POSITION_START.z.toFixed(2)}`;
+        document.getElementById('lpCoords').textContent = `X: ${LISTENER_POSITION_START.x.toFixed(2)}, Y: ${LISTENER_POSITION_START.y.toFixed(2)}, Z: ${LISTENER_POSITION_START.z.toFixed(2)}`;
+
+    </script>
+</body>
+</html>
